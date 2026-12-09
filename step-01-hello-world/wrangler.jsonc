@@ -1,0 +1,7 @@
+{
+  // Step 01: minimal remote MCP server (no auth, no database).
+  // Deployed as its own Worker so earlier/later steps can run side by side.
+  "name": "learn-mcp-step-01",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-09"
+}

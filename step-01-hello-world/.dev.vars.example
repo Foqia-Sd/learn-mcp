@@ -1,0 +1,2 @@
+# Step 01 has no secrets. This file exists so later steps have a familiar pattern.
+# Copy to .dev.vars for local-only values (never commit .dev.vars).
