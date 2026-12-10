@@ -1,0 +1,14 @@
+{
+  // Step 02: notes toolset stored in Workers KV (no auth, no database yet).
+  // Deployed as its own Worker so earlier/later steps can run side by side.
+  "name": "learn-mcp-step-02",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-10",
+  "kv_namespaces": [
+    {
+      "binding": "NOTES",
+      "id": "4884f4129a95453eb549f2de3acd36fa",
+      "preview_id": "c8765ba9c7134d8bb6b39e988d025488"
+    }
+  ]
+}
