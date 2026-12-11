@@ -1,0 +1,15 @@
+{
+  // Step 03: notes server extended with resources and prompts (KV-backed).
+  // Deployed as its own Worker so earlier/later steps can run side by side.
+  // NOTE: KV namespace IDs must be replaced with the new step-03 namespace before deploy.
+  "name": "learn-mcp-step-03",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-11",
+  "kv_namespaces": [
+    {
+      "binding": "NOTES",
+      "id": "TODO_CREATE_STEP_03_KV_NAMESPACE",
+      "preview_id": "TODO_CREATE_STEP_03_KV_NAMESPACE_PREVIEW"
+    }
+  ]
+}
