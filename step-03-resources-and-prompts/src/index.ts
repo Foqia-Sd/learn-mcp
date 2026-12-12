@@ -1,4 +1,5 @@
-import { McpServer } from "@modelcontextprotocol/server";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
+import type { ServerNotifier } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 
@@ -44,6 +45,10 @@ async function writeNote(env: Env, note: Note): Promise<void> {
   await env.NOTES.put(noteKey(note.id), JSON.stringify(note));
 }
 
+function noteUri(id: string): string {
+  return `note://${id}`;
+}
+
 function asText(text: string) {
   return { content: [{ type: "text" as const, text }] };
 }
@@ -59,15 +64,28 @@ function notFound(id: string) {
   };
 }
 
+async function listNotes(env: Env, limit = 50): Promise<Note[]> {
+  const listed = await env.NOTES.list({ prefix: "note:", limit });
+  const notes: Note[] = [];
+  for (const key of listed.keys) {
+    const raw = await env.NOTES.get(key.name);
+    if (raw) notes.push(JSON.parse(raw) as Note);
+  }
+  notes.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return notes;
+}
+
 /**
  * Factory: runs on EVERY request.
  *
  * We build a fresh McpServer per request so no request state is shared between
- * concurrent callers. The handler is created once at module scope (safe: it
- * holds no request data), but this factory stays request-scoped. The env is
- * passed in so tools can reach the NOTES KV binding for this request.
+ * concurrent callers. The handler is created per request too (it needs env),
+ * but this factory stays request-scoped. The env is passed in so tools can
+ * reach the NOTES KV binding. getNotifier() returns the handler's notifier so
+ * tools can announce list changes (only reaches an open subscriptions/listen
+ * stream on this same handler; see NOTES.md for why that is fine in Step 03).
  */
-function createServer(env: Env): McpServer {
+function createServer(env: Env, getNotifier: () => ServerNotifier | undefined): McpServer {
   const server = new McpServer({
     name: "learn-mcp-step-03",
     version: "0.0.1",
@@ -106,18 +124,8 @@ function createServer(env: Env): McpServer {
     },
     async ({ limit }) => {
       const max = limit ?? 20;
-      // List keys by prefix, then read each note. Bounded so we never dump an
-      // unbounded result into the model's context.
-      const listed = await env.NOTES.list({ prefix: "note:", limit: max });
-      const notes: Note[] = [];
-      for (const key of listed.keys) {
-        const raw = await env.NOTES.get(key.name);
-        if (raw) {
-          notes.push(JSON.parse(raw) as Note);
-        }
-      }
-      // Newest first so the most recent note is easiest to find.
-      notes.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      // Bounded list so we never dump an unbounded result into model context.
+      const notes = await listNotes(env, max);
 
       const summary =
         notes.length === 0
@@ -215,6 +223,10 @@ function createServer(env: Env): McpServer {
         updatedAt: now,
       };
       await writeNote(env, note);
+      // Tell connected listeners the resource list changed (Step 03). This is a
+      // best-effort signal: it only reaches a client holding an open
+      // subscriptions/listen stream on this same handler instance.
+      getNotifier()?.resourcesChanged();
       return {
         content: [
           {
@@ -261,6 +273,8 @@ function createServer(env: Env): McpServer {
         return notFound(id);
       }
       await env.NOTES.delete(noteKey(id));
+      // Same best-effort list-changed signal as create_note.
+      getNotifier()?.resourcesChanged();
       return {
         content: [
           { type: "text", text: `Deleted note "${existing.title}" (${id}).` },
@@ -270,15 +284,103 @@ function createServer(env: Env): McpServer {
     },
   );
 
+  // Resource: note://{id} ---------------------------------------------------
+  // Resources are app-controlled context (the host/user attaches them). A
+  // template covers many notes with one URI pattern; resources/list also
+  // exposes concrete note URIs discovered from KV.
+  server.registerResource(
+    "note",
+    new ResourceTemplate("note://{id}", {
+      list: async () => {
+        const notes = await listNotes(env, 50);
+        return {
+          resources: notes.map((note) => ({
+            uri: noteUri(note.id),
+            name: note.title,
+            description: `Saved note (${note.id})`,
+            mimeType: "text/plain",
+          })),
+        };
+      },
+    }),
+    {
+      title: "Saved note",
+      description: "Read the full text of one saved note by its note:// ID.",
+      mimeType: "text/plain",
+    },
+    async (uri, variables) => {
+      const id = String(variables.id ?? "");
+      const note = await readNote(env, id);
+      if (!note) {
+        throw new Error(
+          `No note was found with id "${id}". Use list_notes or resources/list to find a valid note URI.`,
+        );
+      }
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "text/plain",
+            text: `Title: ${note.title}\nID: ${note.id}\nCreated: ${note.createdAt}\nUpdated: ${note.updatedAt}\n\n${note.body}`,
+          },
+        ],
+      };
+    },
+  );
+
+  // Prompt: summarize_notes -------------------------------------------------
+  // Prompts are user-controlled templates. We keep it small and make it tell
+  // the model to use the server's tools/resources (who/when/why in NOTES.md).
+  server.registerPrompt(
+    "summarize_notes",
+    {
+      title: "Summarize notes",
+      description:
+        "Summarize saved notes. Optionally provide a tag/keyword to focus the summary.",
+      argsSchema: z.object({
+        tag: z
+          .string()
+          .trim()
+          .min(1)
+          .max(40)
+          .optional()
+          .describe("Optional keyword to focus on (for example: pricing, follow-up)."),
+      }),
+    },
+    async ({ tag }) => {
+      const focus = tag
+        ? `Focus only on notes related to "${tag}".`
+        : "Summarize the most important notes overall.";
+      return {
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text:
+                `You are summarizing account notes from this MCP server. ${focus}\n\n` +
+                "Use the available MCP tools/resources to gather context before answering: " +
+                "call list_notes (or read resources/list), then read relevant note resources (note://{id}) " +
+                "or call get_note for details. Return a short summary, key follow-ups, and which note IDs you used.",
+            },
+          },
+        ],
+      };
+    },
+  );
+
   return server;
 }
 
 // The handler is created per request so the server factory can close over the
-// request's env (needed for the NOTES KV binding). This stays stateless: no
-// request data is stored at module scope, and each request gets its own server.
+// request's env (needed for the NOTES KV binding) and expose the handler's
+// notifier to tools. This stays stateless: no request data is stored at module
+// scope, and each request gets its own server + handler.
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const handler = createMcpHandler(() => createServer(env));
+    let notifier: ServerNotifier | undefined;
+    const handler = createMcpHandler(() => createServer(env, () => notifier));
+    notifier = handler.notify;
     return handler(request, env, ctx);
   },
 } satisfies ExportedHandler<Env>;

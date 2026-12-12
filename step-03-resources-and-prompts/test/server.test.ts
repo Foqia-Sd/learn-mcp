@@ -1,4 +1,4 @@
-import { SELF } from "cloudflare:test";
+﻿import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -6,18 +6,14 @@ import { describe, expect, it } from "vitest";
  * Worker's /mcp endpoint through SELF, so they exercise the same path a client
  * uses: JSON-RPC over HTTP -> stateless handler -> per-request server factory.
  *
- * The notes are stored in the NOTES KV binding configured in wrangler.jsonc.
+ * Notes are stored in the NOTES KV binding configured in cloudflare.config.ts.
  * Miniflare provides that binding in tests, so these are real reads/writes.
  */
 
 type RpcResponse = {
   jsonrpc: "2.0";
   id: number;
-  result?: {
-    content?: Array<{ type: string; text?: string }>;
-    structuredContent?: Record<string, unknown>;
-    isError?: boolean;
-  };
+  result?: any;
   error?: { code: number; message: string };
 };
 
@@ -45,7 +41,6 @@ async function readRpc(response: Response): Promise<RpcResponse> {
       .split(/\r?\n/)
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice("data:".length).trimStart());
-
     expect(dataLines.length).toBeGreaterThan(0);
     return JSON.parse(dataLines[dataLines.length - 1]) as RpcResponse;
   }
@@ -53,31 +48,27 @@ async function readRpc(response: Response): Promise<RpcResponse> {
   return JSON.parse(body) as RpcResponse;
 }
 
-async function callTool(
-  name: string,
-  args: Record<string, unknown>,
-): Promise<{ status: number; rpc: RpcResponse }> {
-  // A neutral test hostname: the handler only enforces Host allowlists for
-  // localhost and *.workers.dev endpoints, which need DNS-rebinding protection.
+async function rpc(method: string, params: Record<string, unknown>): Promise<{ status: number; rpc: RpcResponse }> {
   const response = await SELF.fetch("http://step-03.test/mcp", {
     method: "POST",
     headers: {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
     },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: nextId++,
-      method: "tools/call",
-      params: { name, arguments: args },
-    }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }),
   });
-
   return { status: response.status, rpc: await readRpc(response) };
 }
 
-describe("notes toolset", () => {
-  it("creates a note and then reads it back by id", async () => {
+async function callTool(
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ status: number; rpc: RpcResponse }> {
+  return rpc("tools/call", { name, arguments: args });
+}
+
+describe("notes toolset (Step 03: tools + resources + prompt)", () => {
+  it("creates a note and then reads it back by id (tool)", async () => {
     const created = await callTool("create_note", {
       title: "Called Ali at Karachi Foods",
       body: "Wants a price list on Friday.",
@@ -116,6 +107,43 @@ describe("notes toolset", () => {
     expect(result.notes.length).toBeLessThanOrEqual(10);
     expect(result.notes.some((n) => n.title === title)).toBe(true);
     expect(listed.rpc.result?.content?.[0]?.text?.toLowerCase()).toContain("note");
+  });
+
+  it("exposes note as a resource template and reads note://{id}", async () => {
+    const created = await callTool("create_note", { title: "Resource note", body: "Read me as a resource." });
+    const note = (created.rpc.result?.structuredContent as { note: Note }).note;
+    const uri = `note://${note.id}`;
+
+    const templates = await rpc("resources/templates/list", {});
+    expect(templates.status).toBe(200);
+    const t = (templates.rpc.result?.resourceTemplates ?? []) as Array<any>;
+    expect(t.some((x) => x.uriTemplate === "note://{id}" && x.name === "note")).toBe(true);
+
+    const list = await rpc("resources/list", {});
+    expect(list.status).toBe(200);
+    const resources = (list.rpc.result?.resources ?? []) as Array<any>;
+    expect(resources.some((r) => r.uri === uri && r.name === "Resource note")).toBe(true);
+
+    const read = await rpc("resources/read", { uri });
+    expect(read.status).toBe(200);
+    const contents = (read.rpc.result?.contents ?? []) as Array<any>;
+    expect(contents[0]?.uri).toBe(uri);
+    expect(contents[0]?.mimeType).toBe("text/plain");
+    expect(contents[0]?.text).toContain("Read me as a resource.");
+    expect(contents[0]?.text).toContain(note.id);
+  });
+
+  it("returns summarize_notes prompt with messages that direct tool/resource use", async () => {
+    const got = await rpc("prompts/get", { name: "summarize_notes", arguments: { tag: "pricing" } });
+    expect(got.status).toBe(200);
+    const messages = (got.rpc.result?.messages ?? []) as Array<any>;
+    expect(messages.length).toBeGreaterThan(0);
+    expect(messages[0]?.role).toBe("user");
+    const text = messages[0]?.content?.text as string;
+    expect(text).toContain("pricing");
+    expect(text).toContain("list_notes");
+    expect(text).toContain("note://{id}");
+    expect(text).toContain("resources/list");
   });
 
   it("deletes a note and then reports it missing with a recoverable error", async () => {
